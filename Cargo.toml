@@ -83,3 +83,7 @@ criterion = "0.4"
 name = "mutex"
 harness = false
 required-features = ["ticket_mutex"]
+
+[[example]]
+name = "debug"
+required-features = ["mutex", "rwlock"]

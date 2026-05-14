@@ -158,7 +158,7 @@ impl<T: ?Sized + fmt::Debug, R> fmt::Debug for TicketMutex<T, R> {
     fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
         match self.try_lock() {
             Some(guard) => write!(f, "Mutex {{ data: ")
-                .and_then(|()| (&*guard).fmt(f))
+                .and_then(|()| (*guard).fmt(f))
                 .and_then(|()| write!(f, " }}")),
             None => write!(f, "Mutex {{ <locked> }}"),
         }
@@ -181,7 +181,7 @@ impl<T: ?Sized, R: RelaxStrategy> TicketMutex<T, R> {
     /// }
     /// ```
     #[inline(always)]
-    pub fn lock(&self) -> TicketMutexGuard<T> {
+    pub fn lock(&self) -> TicketMutexGuard<'_, T> {
         let ticket = self.next_ticket.fetch_add(1, Ordering::Relaxed);
 
         while self.next_serving.load(Ordering::Acquire) != ticket {
@@ -242,7 +242,7 @@ impl<T: ?Sized, R> TicketMutex<T, R> {
     /// assert!(maybe_guard2.is_none());
     /// ```
     #[inline(always)]
-    pub fn try_lock(&self) -> Option<TicketMutexGuard<T>> {
+    pub fn try_lock(&self) -> Option<TicketMutexGuard<'_, T>> {
         // TODO: Replace with `fetch_update` to avoid manual CAS when upgrading MSRV
         let ticket = {
             let mut prev = self.next_ticket.load(Ordering::SeqCst);
@@ -296,7 +296,7 @@ impl<T: ?Sized, R> TicketMutex<T, R> {
     }
 }
 
-impl<T: ?Sized + Default, R> Default for TicketMutex<T, R> {
+impl<T: Default, R> Default for TicketMutex<T, R> {
     fn default() -> Self {
         Self::new(Default::default())
     }

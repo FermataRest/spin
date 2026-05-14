@@ -194,7 +194,7 @@ impl<T: ?Sized, R: RelaxStrategy> FairMutex<T, R> {
     /// }
     /// ```
     #[inline(always)]
-    pub fn lock(&self) -> FairMutexGuard<T> {
+    pub fn lock(&self) -> FairMutexGuard<'_, T> {
         // Can fail to lock even if the spinlock is not locked. May be more efficient than `try_lock`
         // when called in a loop.
         let mut spins = 0;
@@ -262,14 +262,14 @@ impl<T: ?Sized, R> FairMutex<T, R> {
     /// assert!(maybe_guard2.is_none());
     /// ```
     #[inline(always)]
-    pub fn try_lock(&self) -> Option<FairMutexGuard<T>> {
+    pub fn try_lock(&self) -> Option<FairMutexGuard<'_, T>> {
         self.try_lock_starver().ok()
     }
 
     /// Tries to lock this [`FairMutex`] and returns a result that indicates whether the lock was
     /// rejected due to a starver or not.
     #[inline(always)]
-    pub fn try_lock_starver(&self) -> Result<FairMutexGuard<T>, LockRejectReason> {
+    pub fn try_lock_starver(&self) -> Result<FairMutexGuard<'_, T>, LockRejectReason> {
         match self
             .lock
             .compare_exchange(0, LOCKED, Ordering::Acquire, Ordering::Relaxed)
@@ -319,7 +319,7 @@ impl<T: ?Sized, R> FairMutex<T, R> {
     /// ```
     pub fn starve(&self) -> Starvation<'_, T, R> {
         // Add a new starver to the state.
-        if self.lock.fetch_add(STARVED, Ordering::Relaxed) > (core::isize::MAX - 1) as usize {
+        if self.lock.fetch_add(STARVED, Ordering::Relaxed) > (isize::MAX - 1) as usize {
             // In the event of a potential lock overflow, abort.
             crate::abort();
         }
@@ -367,7 +367,7 @@ impl<T: ?Sized + fmt::Debug, R> fmt::Debug for FairMutex<T, R> {
     }
 }
 
-impl<T: ?Sized + Default, R> Default for FairMutex<T, R> {
+impl<T: Default, R> Default for FairMutex<T, R> {
     fn default() -> Self {
         Self::new(Default::default())
     }
