@@ -81,6 +81,7 @@ pub struct SpinMutex<T: ?Sized, R = Spin> {
 pub struct SpinMutexGuard<'a, T: ?Sized + 'a> {
     lock: &'a AtomicBool,
     data: *mut T,
+    phantom: PhantomData<&'a mut T>,
 }
 
 // Same unsafe impls as `std::sync::Mutex`
@@ -241,6 +242,7 @@ impl<T: ?Sized, R> SpinMutex<T, R> {
             Some(SpinMutexGuard {
                 lock: &self.lock,
                 data: unsafe { &mut *self.data.get() },
+                phantom: PhantomData,
             })
         } else {
             None
@@ -299,6 +301,7 @@ impl<T: ?Sized, R> SpinMutex<T, R> {
             Some(SpinMutexGuard {
                 lock: &self.lock,
                 data: unsafe { &mut *self.data.get() },
+                phantom: PhantomData,
             })
         } else {
             None

@@ -83,7 +83,8 @@ pub struct TicketMutex<T: ?Sized, R = Spin> {
 pub struct TicketMutexGuard<'a, T: ?Sized + 'a> {
     next_serving: &'a AtomicUsize,
     ticket: usize,
-    data: &'a mut T,
+    data: *mut T,
+    phantom: PhantomData<&'a mut T>,
 }
 
 unsafe impl<T: ?Sized + Send, R> Sync for TicketMutex<T, R> {}
@@ -197,7 +198,8 @@ impl<T: ?Sized, R: RelaxStrategy> TicketMutex<T, R> {
             //
             // Every other thread has another ticket number so it's
             // definitely stuck in the spin loop above.
-            data: unsafe { &mut *self.data.get() },
+            data: self.data.get(),
+            phantom: PhantomData,
         }
     }
 }
@@ -266,11 +268,8 @@ impl<T: ?Sized, R> TicketMutex<T, R> {
         ticket.map(|ticket| TicketMutexGuard {
             next_serving: &self.next_serving,
             ticket,
-            // Safety
-            // We have a ticket that is equal to the next_serving ticket, so we know:
-            // - that no other thread can have the same ticket id as this thread
-            // - that we are the next one to be served so we have exclusive access to the data
             data: unsafe { &mut *self.data.get() },
+            phantom: PhantomData,
         })
     }
 
@@ -344,13 +343,21 @@ impl<'a, T: ?Sized + fmt::Display> fmt::Display for TicketMutexGuard<'a, T> {
 impl<'a, T: ?Sized> Deref for TicketMutexGuard<'a, T> {
     type Target = T;
     fn deref(&self) -> &T {
-        self.data
+        // SAFETY:
+        // We have a ticket that is equal to the next_serving ticket, so we know:
+        // - that no other thread can have the same ticket id as this thread
+        // - that we are the next one to be served so we have exclusive access to the data
+        unsafe { &*self.data }
     }
 }
 
 impl<'a, T: ?Sized> DerefMut for TicketMutexGuard<'a, T> {
     fn deref_mut(&mut self) -> &mut T {
-        self.data
+        // SAFETY:
+        // We have a ticket that is equal to the next_serving ticket, so we know:
+        // - that no other thread can have the same ticket id as this thread
+        // - that we are the next one to be served so we have exclusive access to the data
+        unsafe { &mut *self.data }
     }
 }
 

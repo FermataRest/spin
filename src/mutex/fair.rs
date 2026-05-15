@@ -84,6 +84,7 @@ pub struct FairMutex<T: ?Sized, R = Spin> {
 pub struct FairMutexGuard<'a, T: ?Sized + 'a> {
     lock: &'a AtomicUsize,
     data: *mut T,
+    phantom: PhantomData<&'a mut T>,
 }
 
 /// A handle that indicates that we have been trying to acquire the lock for a while.
@@ -219,6 +220,7 @@ impl<T: ?Sized, R: RelaxStrategy> FairMutex<T, R> {
         FairMutexGuard {
             lock: &self.lock,
             data: unsafe { &mut *self.data.get() },
+            phantom: PhantomData,
         }
     }
 }
@@ -278,6 +280,7 @@ impl<T: ?Sized, R> FairMutex<T, R> {
             0 => Ok(FairMutexGuard {
                 lock: &self.lock,
                 data: unsafe { &mut *self.data.get() },
+                phantom: PhantomData,
             }),
             LOCKED => Err(LockRejectReason::Locked),
             _ => Err(LockRejectReason::Starved),
@@ -456,6 +459,7 @@ impl<'a, T: ?Sized, R> Starvation<'a, T, R> {
             Ok(FairMutexGuard {
                 lock: &self.lock.lock,
                 data: self.lock.data.get(),
+                phantom: PhantomData,
             })
         } else {
             // Another user is starving, fail.
@@ -505,6 +509,7 @@ impl<'a, T: ?Sized, R> Starvation<'a, T, R> {
             Ok(FairMutexGuard {
                 lock: &self.lock.lock,
                 data: self.lock.data.get(),
+                phantom: PhantomData,
             })
         } else {
             Err(self)
