@@ -46,7 +46,7 @@ compile_error!("The `mutex` feature flag was used (perhaps through another featu
 #[cfg(all(not(feature = "use_ticket_mutex"), feature = "spin_mutex"))]
 type InnerMutex<T, R> = self::spin::SpinMutex<T, R>;
 #[cfg(all(not(feature = "use_ticket_mutex"), feature = "spin_mutex"))]
-type InnerMutexGuard<'a, T> = self::spin::SpinMutexGuard<'a, T>;
+type InnerMutexGuard<'a, T, R> = self::spin::SpinMutexGuard<'a, T, R>;
 
 #[cfg(feature = "use_ticket_mutex")]
 type InnerMutex<T, R> = self::ticket::TicketMutex<T, R>;

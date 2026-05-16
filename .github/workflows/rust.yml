@@ -42,7 +42,6 @@ jobs:
           RUSTFLAGS: ${{ env.RUSTFLAGS }} -Z randomize-layout
       
       - name: Catch missing feature flags
-        if: startsWith(matrix.rust, 'nightly')
         run: cargo check -Z features=dev_dep
     
       - name: Install cargo-hack
