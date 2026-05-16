@@ -79,18 +79,15 @@ const WRITER: usize = 1;
 ///
 /// When the guard falls out of scope it will decrement the read count,
 /// potentially releasing the lock.
-pub struct RwLockReadGuard<'a, T: 'a + ?Sized> {
-    lock: &'a AtomicUsize,
-    data: *const T,
+pub struct RwLockReadGuard<'a, T: 'a + ?Sized, R = Spin> {
+    inner: &'a RwLock<T, R>,
 }
 
 /// A guard that provides mutable data access.
 ///
 /// When the guard falls out of scope it will release the lock.
 pub struct RwLockWriteGuard<'a, T: 'a + ?Sized, R = Spin> {
-    phantom: PhantomData<R>,
     inner: &'a RwLock<T, R>,
-    data: *mut T,
 }
 
 /// A guard that provides immutable data access but can be upgraded to [`RwLockWriteGuard`].
@@ -101,23 +98,31 @@ pub struct RwLockWriteGuard<'a, T: 'a + ?Sized, R = Spin> {
 ///
 /// When the guard falls out of scope it will release the lock.
 pub struct RwLockUpgradableGuard<'a, T: 'a + ?Sized, R = Spin> {
-    phantom: PhantomData<R>,
     inner: &'a RwLock<T, R>,
-    data: *const T,
 }
 
-// Same unsafe impls as `std::sync::RwLock`
+// SAFETY: Same unsafe impls as `std::sync::RwLock`
 unsafe impl<T: ?Sized + Send, R> Send for RwLock<T, R> {}
 unsafe impl<T: ?Sized + Send + Sync, R> Sync for RwLock<T, R> {}
 
-unsafe impl<T: ?Sized + Send + Sync, R> Send for RwLockWriteGuard<'_, T, R> {}
-unsafe impl<T: ?Sized + Send + Sync, R> Sync for RwLockWriteGuard<'_, T, R> {}
+// SAFETY: Write guards can be thought of as mutable reference to the inner data. In fact, this
+// would be their ideal representation if it were not for the need for the critical section to end
+// *after* the reference is no longer live.
+unsafe impl<T: ?Sized, R> Sync for RwLockWriteGuard<'_, T, R> where for<'a> &'a mut T: Sync {}
+unsafe impl<T: ?Sized, R> Send for RwLockWriteGuard<'_, T, R> where for<'a> &'a mut T: Send {}
 
-unsafe impl<T: ?Sized + Sync> Send for RwLockReadGuard<'_, T> {}
-unsafe impl<T: ?Sized + Sync> Sync for RwLockReadGuard<'_, T> {}
+// SAFETY: Read guards can be thought of as immutable reference to the inner data. In fact, this
+// would be their ideal representation if it were not for the need for the critical section to end
+// *after* the reference is no longer live.
+unsafe impl<T: ?Sized, R> Sync for RwLockReadGuard<'_, T, R> where for<'a> &'a T: Sync {}
+unsafe impl<T: ?Sized, R> Send for RwLockReadGuard<'_, T, R> where for<'a> &'a T: Send {}
 
-unsafe impl<T: ?Sized + Send + Sync, R> Send for RwLockUpgradableGuard<'_, T, R> {}
-unsafe impl<T: ?Sized + Send + Sync, R> Sync for RwLockUpgradableGuard<'_, T, R> {}
+// SAFETY: Read guards can be thought of as immutable reference to the inner data. In fact, this
+// would be their ideal representation if it were not for the need for the critical section to end
+// *after* the reference is no longer live. Note that the ability to upgrade the lock does not
+// result in extra requirements: those are already assured by `RwLockWriteGuard` on upgrade.
+unsafe impl<T: ?Sized> Sync for RwLockUpgradableGuard<'_, T> where for<'a> &'a T: Sync {}
+unsafe impl<T: ?Sized> Send for RwLockUpgradableGuard<'_, T> where for<'a> &'a T: Send {}
 
 impl<T, R> RwLock<T, R> {
     /// Creates a new spinlock wrapping the supplied data.
@@ -205,7 +210,7 @@ impl<T: ?Sized, R: RelaxStrategy> RwLock<T, R> {
     /// }
     /// ```
     #[inline]
-    pub fn read(&self) -> RwLockReadGuard<'_, T> {
+    pub fn read(&self) -> RwLockReadGuard<'_, T, R> {
         loop {
             match self.try_read() {
                 Some(guard) => return guard,
@@ -294,7 +299,7 @@ impl<T: ?Sized, R> RwLock<T, R> {
     /// }
     /// ```
     #[inline]
-    pub fn try_read(&self) -> Option<RwLockReadGuard<'_, T>> {
+    pub fn try_read(&self) -> Option<RwLockReadGuard<'_, T, R>> {
         let value = self.acquire_reader();
 
         // We check the UPGRADED bit here so that new readers are prevented when an UPGRADED lock is held.
@@ -304,10 +309,7 @@ impl<T: ?Sized, R> RwLock<T, R> {
             self.lock.fetch_sub(READER, Ordering::Release);
             None
         } else {
-            Some(RwLockReadGuard {
-                lock: &self.lock,
-                data: unsafe { &*self.data.get() },
-            })
+            Some(RwLockReadGuard { inner: self })
         }
     }
 
@@ -374,11 +376,7 @@ impl<T: ?Sized, R> RwLock<T, R> {
         )
         .is_ok()
         {
-            Some(RwLockWriteGuard {
-                phantom: PhantomData,
-                inner: self,
-                data: unsafe { &mut *self.data.get() },
-            })
+            Some(RwLockWriteGuard { inner: self })
         } else {
             None
         }
@@ -421,11 +419,7 @@ impl<T: ?Sized, R> RwLock<T, R> {
     #[inline]
     pub fn try_upgradeable_read(&self) -> Option<RwLockUpgradableGuard<'_, T, R>> {
         if self.lock.fetch_or(UPGRADED, Ordering::Acquire) & (WRITER | UPGRADED) == 0 {
-            Some(RwLockUpgradableGuard {
-                phantom: PhantomData,
-                inner: self,
-                data: unsafe { &*self.data.get() },
-            })
+            Some(RwLockUpgradableGuard { inner: self })
         } else {
             // We can't unflip the UPGRADED bit back just yet as there is another upgradeable or write lock.
             // When they unlock, they will clear the bit.
@@ -475,7 +469,7 @@ impl<T, R> From<T> for RwLock<T, R> {
     }
 }
 
-impl<'rwlock, T: ?Sized> RwLockReadGuard<'rwlock, T> {
+impl<'rwlock, T: ?Sized, R> RwLockReadGuard<'rwlock, T, R> {
     /// Leak the lock guard, yielding a reference to the underlying data.
     ///
     /// Note that this function will permanently lock the original lock for all but reading locks.
@@ -491,17 +485,17 @@ impl<'rwlock, T: ?Sized> RwLockReadGuard<'rwlock, T> {
     pub fn leak(this: Self) -> &'rwlock T {
         let this = ManuallyDrop::new(this);
         // Safety: We know statically that only we are referencing data
-        unsafe { &*this.data }
+        unsafe { &*this.inner.data.get() }
     }
 }
 
-impl<'rwlock, T: ?Sized + fmt::Debug> fmt::Debug for RwLockReadGuard<'rwlock, T> {
+impl<'rwlock, T: ?Sized + fmt::Debug, R> fmt::Debug for RwLockReadGuard<'rwlock, T, R> {
     fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
         fmt::Debug::fmt(&**self, f)
     }
 }
 
-impl<'rwlock, T: ?Sized + fmt::Display> fmt::Display for RwLockReadGuard<'rwlock, T> {
+impl<'rwlock, T: ?Sized + fmt::Display, R> fmt::Display for RwLockReadGuard<'rwlock, T, R> {
     fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
         fmt::Display::fmt(&**self, f)
     }
@@ -548,11 +542,7 @@ impl<'rwlock, T: ?Sized, R> RwLockUpgradableGuard<'rwlock, T, R> {
             mem::forget(self);
 
             // Upgrade successful
-            Ok(RwLockWriteGuard {
-                phantom: PhantomData,
-                inner,
-                data: unsafe { &mut *inner.data.get() },
-            })
+            Ok(RwLockWriteGuard { inner })
         } else {
             Err(self)
         }
@@ -597,7 +587,7 @@ impl<'rwlock, T: ?Sized, R> RwLockUpgradableGuard<'rwlock, T, R> {
     /// assert!(mylock.try_read().is_some());
     /// assert_eq!(*readable, 1);
     /// ```
-    pub fn downgrade(self) -> RwLockReadGuard<'rwlock, T> {
+    pub fn downgrade(self) -> RwLockReadGuard<'rwlock, T, R> {
         // Reserve the read guard for ourselves
         self.inner.acquire_reader();
 
@@ -606,10 +596,7 @@ impl<'rwlock, T: ?Sized, R> RwLockUpgradableGuard<'rwlock, T, R> {
         // Dropping self removes the UPGRADED bit
         mem::drop(self);
 
-        RwLockReadGuard {
-            lock: &inner.lock,
-            data: unsafe { &*inner.data.get() },
-        }
+        RwLockReadGuard { inner }
     }
 
     /// Leak the lock guard, yielding a reference to the underlying data.
@@ -627,7 +614,7 @@ impl<'rwlock, T: ?Sized, R> RwLockUpgradableGuard<'rwlock, T, R> {
     pub fn leak(this: Self) -> &'rwlock T {
         let this = ManuallyDrop::new(this);
         // Safety: We know statically that only we are referencing data
-        unsafe { &*this.data }
+        unsafe { &*this.inner.data.get() }
     }
 }
 
@@ -657,7 +644,7 @@ impl<'rwlock, T: ?Sized, R> RwLockWriteGuard<'rwlock, T, R> {
     /// assert_eq!(*readable, 1);
     /// ```
     #[inline]
-    pub fn downgrade(self) -> RwLockReadGuard<'rwlock, T> {
+    pub fn downgrade(self) -> RwLockReadGuard<'rwlock, T, R> {
         // Reserve the read guard for ourselves
         self.inner.acquire_reader();
 
@@ -666,10 +653,7 @@ impl<'rwlock, T: ?Sized, R> RwLockWriteGuard<'rwlock, T, R> {
         // Dropping self removes the UPGRADED bit
         mem::drop(self);
 
-        RwLockReadGuard {
-            lock: &inner.lock,
-            data: unsafe { &*inner.data.get() },
-        }
+        RwLockReadGuard { inner }
     }
 
     /// Downgrades the writable lock guard to an upgradable, shared lock guard. Cannot fail and is guaranteed not to spin.
@@ -698,11 +682,7 @@ impl<'rwlock, T: ?Sized, R> RwLockWriteGuard<'rwlock, T, R> {
         // Dropping self removes the UPGRADED bit
         mem::forget(self);
 
-        RwLockUpgradableGuard {
-            phantom: PhantomData,
-            inner,
-            data: unsafe { &*inner.data.get() },
-        }
+        RwLockUpgradableGuard { inner }
     }
 
     /// Leak the lock guard, yielding a mutable reference to the underlying data.
@@ -719,9 +699,9 @@ impl<'rwlock, T: ?Sized, R> RwLockWriteGuard<'rwlock, T, R> {
     /// ```
     #[inline]
     pub fn leak(this: Self) -> &'rwlock mut T {
-        let mut this = ManuallyDrop::new(this);
+        let this = ManuallyDrop::new(this);
         // Safety: We know statically that only we are referencing data
-        unsafe { &mut *this.data }
+        unsafe { &mut *this.inner.data.get() }
     }
 }
 
@@ -737,12 +717,12 @@ impl<'rwlock, T: ?Sized + fmt::Display, R> fmt::Display for RwLockWriteGuard<'rw
     }
 }
 
-impl<'rwlock, T: ?Sized> Deref for RwLockReadGuard<'rwlock, T> {
+impl<'rwlock, T: ?Sized, R> Deref for RwLockReadGuard<'rwlock, T, R> {
     type Target = T;
 
     fn deref(&self) -> &T {
         // Safety: We know statically that only we are referencing data
-        unsafe { &*self.data }
+        unsafe { &*self.inner.data.get() }
     }
 }
 
@@ -751,7 +731,7 @@ impl<'rwlock, T: ?Sized, R> Deref for RwLockUpgradableGuard<'rwlock, T, R> {
 
     fn deref(&self) -> &T {
         // Safety: We know statically that only we are referencing data
-        unsafe { &*self.data }
+        unsafe { &*self.inner.data.get() }
     }
 }
 
@@ -760,21 +740,21 @@ impl<'rwlock, T: ?Sized, R> Deref for RwLockWriteGuard<'rwlock, T, R> {
 
     fn deref(&self) -> &T {
         // Safety: We know statically that only we are referencing data
-        unsafe { &*self.data }
+        unsafe { &*self.inner.data.get() }
     }
 }
 
 impl<'rwlock, T: ?Sized, R> DerefMut for RwLockWriteGuard<'rwlock, T, R> {
     fn deref_mut(&mut self) -> &mut T {
         // Safety: We know statically that only we are referencing data
-        unsafe { &mut *self.data }
+        unsafe { &mut *self.inner.data.get() }
     }
 }
 
-impl<'rwlock, T: ?Sized> Drop for RwLockReadGuard<'rwlock, T> {
+impl<'rwlock, T: ?Sized, R> Drop for RwLockReadGuard<'rwlock, T, R> {
     fn drop(&mut self) {
-        debug_assert!(self.lock.load(Ordering::Relaxed) & !(WRITER | UPGRADED) > 0);
-        self.lock.fetch_sub(READER, Ordering::Release);
+        debug_assert!(self.inner.lock.load(Ordering::Relaxed) & !(WRITER | UPGRADED) > 0);
+        self.inner.lock.fetch_sub(READER, Ordering::Release);
     }
 }
 
@@ -836,11 +816,7 @@ unsafe impl<R: RelaxStrategy> lock_api_crate::RawRwLock for RwLock<(), R> {
 
     #[inline(always)]
     unsafe fn unlock_exclusive(&self) {
-        drop(RwLockWriteGuard {
-            inner: self,
-            data: &mut (),
-            phantom: PhantomData,
-        });
+        drop(RwLockWriteGuard { inner: self });
     }
 
     #[inline(always)]
@@ -857,10 +833,7 @@ unsafe impl<R: RelaxStrategy> lock_api_crate::RawRwLock for RwLock<(), R> {
 
     #[inline(always)]
     unsafe fn unlock_shared(&self) {
-        drop(RwLockReadGuard {
-            lock: &self.lock,
-            data: &(),
-        });
+        drop(RwLockReadGuard { inner: self });
     }
 
     #[inline(always)]
@@ -885,30 +858,18 @@ unsafe impl<R: RelaxStrategy> lock_api_crate::RawRwLockUpgrade for RwLock<(), R>
 
     #[inline(always)]
     unsafe fn unlock_upgradable(&self) {
-        drop(RwLockUpgradableGuard {
-            inner: self,
-            data: &(),
-            phantom: PhantomData,
-        });
+        drop(RwLockUpgradableGuard { inner: self });
     }
 
     #[inline(always)]
     unsafe fn upgrade(&self) {
-        let tmp_guard = RwLockUpgradableGuard {
-            inner: self,
-            data: &(),
-            phantom: PhantomData,
-        };
+        let tmp_guard = RwLockUpgradableGuard { inner: self };
         core::mem::forget(tmp_guard.upgrade());
     }
 
     #[inline(always)]
     unsafe fn try_upgrade(&self) -> bool {
-        let tmp_guard = RwLockUpgradableGuard {
-            inner: self,
-            data: &(),
-            phantom: PhantomData,
-        };
+        let tmp_guard = RwLockUpgradableGuard { inner: self };
         tmp_guard.try_upgrade().map(core::mem::forget).is_ok()
     }
 }
@@ -916,11 +877,7 @@ unsafe impl<R: RelaxStrategy> lock_api_crate::RawRwLockUpgrade for RwLock<(), R>
 #[cfg(feature = "lock_api")]
 unsafe impl<R: RelaxStrategy> lock_api_crate::RawRwLockDowngrade for RwLock<(), R> {
     unsafe fn downgrade(&self) {
-        let tmp_guard = RwLockWriteGuard {
-            inner: self,
-            data: &mut (),
-            phantom: PhantomData,
-        };
+        let tmp_guard = RwLockWriteGuard { inner: self };
         core::mem::forget(tmp_guard.downgrade());
     }
 }
@@ -928,20 +885,12 @@ unsafe impl<R: RelaxStrategy> lock_api_crate::RawRwLockDowngrade for RwLock<(), 
 #[cfg(feature = "lock_api")]
 unsafe impl<R: RelaxStrategy> lock_api_crate::RawRwLockUpgradeDowngrade for RwLock<(), R> {
     unsafe fn downgrade_upgradable(&self) {
-        let tmp_guard = RwLockUpgradableGuard {
-            inner: self,
-            data: &(),
-            phantom: PhantomData,
-        };
+        let tmp_guard = RwLockUpgradableGuard { inner: self };
         core::mem::forget(tmp_guard.downgrade());
     }
 
     unsafe fn downgrade_to_upgradable(&self) {
-        let tmp_guard = RwLockWriteGuard {
-            inner: self,
-            data: &mut (),
-            phantom: PhantomData,
-        };
+        let tmp_guard = RwLockWriteGuard { inner: self };
         core::mem::forget(tmp_guard.downgrade_to_upgradeable());
     }
 }
