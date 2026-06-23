@@ -1144,9 +1144,12 @@ mod tests {
             drop(shared);
 
             s.spawn(|| {
-                let mut writer = lock.try_write().expect("try_write should succeed!");
-                *writer = std::hint::black_box(999);
-            });
+                if lock.try_write().is_some() {
+                    panic!("try_write should not succeed because lock is held");
+                }
+            })
+            .join()
+            .unwrap();
 
             std::hint::black_box(*upgradable);
 
