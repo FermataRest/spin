@@ -2,7 +2,7 @@
 
 use core::{
     cell::UnsafeCell,
-    mem::MaybeUninit,
+    mem::{ManuallyDrop, MaybeUninit},
     sync::atomic::{AtomicUsize, Ordering},
     fmt,
 };
@@ -95,10 +95,11 @@ impl<T> Once<T> {
 
     /// Get a reference to the initialized instance. Must only be called once COMPLETE.
     unsafe fn force_into_inner(self) -> T {
+        let mut this = ManuallyDrop::new(self);
         // SAFETY:
         // * `UnsafeCell`/inner deref: data never changes again
         // * `MaybeUninit`/outer deref: data was initialized
-        (*self.data.get()).as_ptr().read()
+        this.data.get_mut().assume_init_read()
     }
 
     /// Performs an initialization routine once and only once. The given closure
@@ -453,5 +454,13 @@ mod tests {
         assert!(unsafe {
             !CALLED
         });
+    }
+
+    #[test]
+    fn drop_boxed() {
+        let boxed = Box::new(5);
+        let once = Once::<_, Spin>::initialized(boxed);
+        let boxed = once.try_into_inner().unwrap();
+        println!("{}", boxed);
     }
 }
