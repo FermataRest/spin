@@ -2,13 +2,30 @@
 
 use super::*;
 
-unsafe trait RawMutex {
+#[doc(hidden)]
+pub unsafe trait RawMutex {
     const INIT: Self;
+
     type Guard<'a>;
 
+    fn try_lock(&self) -> Option<Self::Guard<'_>>;
+
     fn lock(&self) -> Self::Guard<'_>;
+
     unsafe fn unlock(guard: &mut Self::Guard<'_>);
+
     unsafe fn force_unlock(&self);
+
+    fn is_locked(&self) -> bool {
+        match self.try_lock() {
+            // SAFETY: We just locked the mutex, so we have the exclusive right to unlock it
+            Some(mut guard) => unsafe {
+                Self::unlock(&mut guard);
+                true
+            },
+            None => false,
+        }
+    }
 }
 
 /// A type providing mutually-exclusive access to shared data.
@@ -47,6 +64,16 @@ impl<T, L: RawMutex> Mutex<T, L> {
 }
 
 impl<T: ?Sized, L: RawMutex> Mutex<T, L> {
+    /// Returns `true` if the mutex is currently locked.
+    ///
+    /// It should be noted that the return value of this function should be considered *out of date*
+    /// the moment it is read: as such, it should not be used for synchronising or guarding
+    /// anything. However, it can be useful as a heuristic to determine when a lock is under
+    /// contention.
+    pub fn is_locked(&self) -> bool {
+        self.lock.is_locked()
+    }
+
     /// Lock the mutex, allowing the current thread to access the data contained within.
     #[inline]
     pub fn lock(&self) -> MutexGuard<'_, T, L> {
@@ -55,6 +82,19 @@ impl<T: ?Sized, L: RawMutex> Mutex<T, L> {
             // SAFETY: We've just locked the mutex so we now have exclusive access
             data: mem::ManuallyDrop::new(unsafe { &mut *self.data.get() }),
         }
+    }
+
+    /// Attempt to lock the mutex, returning `None` if it is currently locked.
+    ///
+    /// This function will never 'block' in the sense that it will never wait for another thread's
+    /// critical section to finish before returning.
+    #[inline]
+    pub fn try_lock(&self) -> Option<MutexGuard<'_, T, L>> {
+        Some(MutexGuard {
+            guard: self.lock.try_lock()?,
+            // SAFETY: We've just locked the mutex so we now have exclusive access
+            data: mem::ManuallyDrop::new(unsafe { &mut *self.data.get() }),
+        })
     }
 
     /// Forcibly unlock the mutex, allowing any thread to lock it.
@@ -109,6 +149,39 @@ impl<'a, T: ?Sized, L: RawMutex> Drop for MutexGuard<'a, T, L> {
     }
 }
 
+impl<'a, T: ?Sized, L: RawMutex> MutexGuard<'a, T, L> {
+    /// Decompose the guard into its fields without running the guard's `Drop` impl.
+    fn decompose(mut self) -> (L::Guard<'a>, &'a mut T) {
+        // SAFETY: We never touch the contents of `self.data` again
+        let data = unsafe { mem::ManuallyDrop::take(&mut self.data) };
+        let this = mem::ManuallyDrop::new(self);
+        // SAFETY: We never expose a reference to `this` again, and never call its Drop impl, so we
+        // are fine to assume ownership over its constituent parts.
+        let guard = unsafe { core::ptr::read(&this.guard) };
+        (guard, data)
+    }
+
+    /// Leak the mutex guard, permanently locking the mutex but allowing a reference to the mutex's
+    /// data to live potentially as long as the mutex itself instead of just the guard.
+    ///
+    /// Note that [`Mutex::force_unlock`] may be used to return the mutex to an unlocked state
+    /// afterward, but it is imperative that any references to the data are no longer live (in
+    /// scope).
+    pub fn leak(this: Self) -> &'a mut T {
+        this.decompose().1
+    }
+
+    /// Map this mutex guard from the current inner data reference to a sub-reference of that same
+    /// data.
+    pub fn map<U, F: FnOnce(&mut T) -> &mut U>(this: Self, f: F) -> MutexGuard<'a, U, L> {
+        let (guard, data) = this.decompose();
+        MutexGuard {
+            guard,
+            data: mem::ManuallyDrop::new(f(data)),
+        }
+    }
+}
+
 /// A locking strategy for [`Mutex`] implemented via a naive CAS on an atomic boolean.
 pub struct SpinMutex(AtomicBool);
 
@@ -131,6 +204,15 @@ unsafe impl RawMutex for SpinMutex {
     }
 
     #[inline]
+    fn try_lock(&self) -> Option<Self::Guard<'_>> {
+        if self.0.swap(true, Ordering::Acquire) {
+            None
+        } else {
+            Some(self)
+        }
+    }
+
+    #[inline]
     unsafe fn unlock(this: &mut Self::Guard<'_>) {
         // SAFETY: Caller is required to ensure that this call is paired with a previous call to `Self::lock`
         this.force_unlock();
@@ -139,6 +221,11 @@ unsafe impl RawMutex for SpinMutex {
     #[inline]
     unsafe fn force_unlock(&self) {
         self.0.store(false, Ordering::Release);
+    }
+
+    #[inline]
+    fn is_locked(&self) -> bool {
+        self.0.load(Ordering::Relaxed)
     }
 }
 
@@ -172,6 +259,27 @@ unsafe impl RawMutex for TicketMutex {
     }
 
     #[inline]
+    fn try_lock(&self) -> Option<Self::Guard<'_>> {
+        // TODO: Replace with `fetch_update` to avoid manual CAS when upgrading MSRV
+        let mut prev = self.queue.load(Ordering::SeqCst);
+        loop {
+            if self.serving.load(Ordering::Acquire) == prev {
+                match self.queue.compare_exchange_weak(
+                    prev,
+                    prev.wrapping_add(1),
+                    Ordering::SeqCst,
+                    Ordering::SeqCst,
+                ) {
+                    Ok(_) => break Some(self),
+                    Err(next_prev) => prev = next_prev,
+                }
+            } else {
+                break None;
+            }
+        }
+    }
+
+    #[inline]
     unsafe fn unlock(this: &mut Self::Guard<'_>) {
         // SAFETY: Caller is required to ensure that this call is paired with a previous call to `Self::lock`
         this.force_unlock();
@@ -180,5 +288,10 @@ unsafe impl RawMutex for TicketMutex {
     #[inline]
     unsafe fn force_unlock(&self) {
         self.serving.fetch_add(1, Ordering::Release);
+    }
+
+    #[inline]
+    fn is_locked(&self) -> bool {
+        self.queue.load(Ordering::Relaxed) != self.serving.load(Ordering::Relaxed)
     }
 }
