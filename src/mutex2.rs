@@ -34,6 +34,7 @@ pub unsafe trait RawMutex {
 /// [`Mutex::lock`]. The lifetime of the access is guarded by [`MutexGuard`], from which references
 /// to the inner data may be obtained. When the guard is dropped, the access ends and the mutex may
 /// be locked by another thread.
+#[repr(C)] // Helps to enable cache-line related optimisations by the end user
 pub struct Mutex<T: ?Sized, L = SpinMutex> {
     lock: L,
     data: UnsafeCell<T>,
@@ -193,19 +194,35 @@ unsafe impl RawMutex for SpinMutex {
 
     #[inline]
     fn lock(&self) -> Self::Guard<'_> {
-        while self
-            .0
-            .compare_exchange_weak(false, true, Ordering::Acquire, Ordering::Relaxed)
-            .is_err()
+        'outer: loop
         {
-            core::hint::spin_loop();
+            while self
+                .is_locked()
+            {
+                core::hint::spin_loop();
+            }
+            if
+                !self
+                    .is_locked() &&
+                !self
+                    .0
+                    .swap(true, Ordering::Acquire)
+            {
+                break 'outer self
+            }
         }
-        self
     }
 
     #[inline]
     fn try_lock(&self) -> Option<Self::Guard<'_>> {
-        if self.0.swap(true, Ordering::Acquire) {
+        // First we load the lock. If its locked, return `None`
+        // If we get back false instead, we do a `swap`.
+        //
+        // Operation succeeds if both `load` and `swap` agree on 
+        // the state of the lock.
+        //
+        // Suited for high contention.
+        if self.is_locked() || self.0.swap(true, Ordering::Acquire) {
             None
         } else {
             Some(self)
