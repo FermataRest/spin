@@ -16,6 +16,10 @@ use core::{
 };
 
 /// A [spin lock](https://en.m.wikipedia.org/wiki/Spinlock) providing mutually exclusive access to data.
+/// 
+/// The performance of this spin lock can be enhanced in high contention scenarios by
+/// aligning `T` to the size of a cache-line.  
+/// However, this increases the size of the spin lock.
 ///
 /// # Example
 ///
@@ -69,6 +73,7 @@ use core::{
 /// #     t.join().unwrap();
 /// # }
 /// ```
+#[repr(C)]
 pub struct SpinMutex<T: ?Sized, R = Spin> {
     phantom: PhantomData<R>,
     pub(crate) lock: AtomicBool,
@@ -177,15 +182,40 @@ impl<T: ?Sized, R: RelaxStrategy> SpinMutex<T, R> {
     /// ```
     #[inline(always)]
     pub fn lock(&self) -> SpinMutexGuard<'_, T, R> {
-        // Can fail to lock even if the spinlock is not locked. May be more efficient than `try_lock`
-        // when called in a loop.
-        loop {
-            if let Some(guard) = self.try_lock_weak() {
-                break guard;
-            }
-
-            while self.is_locked() {
+        // We use this instead of CAS loops to prevent cache bouncing at high contention
+        //
+        // CAS requires Exclusive access to the lock which can invalidate the cache on
+        // the thread which has already acquired it. This Exclusive access is costly
+        // since the CAS could fail.
+        //
+        // So, we do a pre-read and lock it if the lock wasnt already taken.
+        // Pre-reads are cheap since they dont require an Exclusive
+        loop
+        {
+            // Backoff
+            //
+            // Additionally, this enhances performance by requesting
+            // RFOs
+            while self
+                .lock
+                .load(Ordering::Relaxed)
+            {
                 R::relax();
+            }
+            // Perform a pre-read. If the locks taken, Backoff
+            //
+            // If the lock isnt taken, we (try to) take the lock.
+            // If `swap` and `load` agree on the lock state, we break the loop
+            if
+                !self
+                    .lock
+                    .load(Ordering::Relaxed) &&
+                !self
+                    .lock
+                    .swap(true, Ordering::Acquire)
+            {
+                // Return the Guard once locked
+                return SpinMutexGuard { inner: self }
             }
         }
     }
