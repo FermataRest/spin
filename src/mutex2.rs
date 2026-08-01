@@ -34,6 +34,7 @@ pub unsafe trait RawMutex {
 /// [`Mutex::lock`]. The lifetime of the access is guarded by [`MutexGuard`], from which references
 /// to the inner data may be obtained. When the guard is dropped, the access ends and the mutex may
 /// be locked by another thread.
+#[repr(C)] // repr(C) allows end users to enable (opt-into) cache related performance improvements
 pub struct Mutex<T: ?Sized, L = SpinMutex> {
     lock: L,
     data: UnsafeCell<T>,
@@ -193,19 +194,52 @@ unsafe impl RawMutex for SpinMutex {
 
     #[inline]
     fn lock(&self) -> Self::Guard<'_> {
-        while self
-            .0
-            .compare_exchange_weak(false, true, Ordering::Acquire, Ordering::Relaxed)
-            .is_err()
+        // We use this instead of CAS loops to prevent cache bouncing at high contention
+        //
+        // CAS requires Exclusive access to the lock which can invalidate the cache on
+        // the thread which has already acquired it. This Exclusive access is costly
+        // since the CAS could fail.
+        //
+        // So, we do a pre-read and lock it if the lock wasnt already taken.
+        // Pre-reads are cheap since they dont require an Exclusive
+        loop
         {
-            core::hint::spin_loop();
+            // Backoff
+            //
+            // Additionally, this enhances performance by requesting
+            // RFOs
+            while self
+                .is_locked()
+            {
+                core::hint::spin_loop();
+            }
+            // Perform a pre-read. If the locks taken, Backoff
+            //
+            // If the lock isnt taken, we (try to) take the lock.
+            // If `swap` and `load` agree on the lock state, we break the loop
+            if
+                !self
+                    .is_locked() &&
+                !self
+                    .0
+                    .swap(true, Ordering::Acquire)
+            {
+                // Return `self` once successfully locked
+                return self;
+            }
         }
-        self
     }
 
     #[inline]
     fn try_lock(&self) -> Option<Self::Guard<'_>> {
-        if self.0.swap(true, Ordering::Acquire) {
+        // First we load the lock. If its locked, return `None`
+        // If we get back false instead, we do a `swap`.
+        //
+        // Operation succeeds if both `load` and `swap` agree on 
+        // the state of the lock.
+        //
+        // Suited for high contention.
+        if self.is_locked() || self.0.swap(true, Ordering::Acquire) {
             None
         } else {
             Some(self)
